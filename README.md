@@ -39,7 +39,7 @@ Measured with the previous Qwen-Image 2512 pipeline.
 
 ```mermaid
 flowchart TD
-    A["Original.png"]
+    A["original.png"]
     B["Qwen-Image 2.1 GGUF Q8_0<br>img2img at 1280²"]
     B_note["last 5 of 32 steps\n(strength 0.156)"]
     C["Frequency-domain restore<br>low_clean + high_orig"]
@@ -77,6 +77,19 @@ Output: `out/<name>_desynth_s32_d0.156_p1_r2.4_bw12.png`. Random seed per run by
 default. First run downloads ~1.4 GB of VAE, processor and configs from
 Hugging Face and caches them.
 
+The default input file is `original.png` (all lowercase) — the case matters
+on Linux/macOS filesystems. Outputs carry the seed and the sampling/restore
+parameters in PNG text chunks, so a random-seed run stays reproducible from
+the file alone.
+
+### Run (macOS / Linux)
+
+```bash
+python3 -m pip install -r requirements_mac.txt
+python3 desynth.py                    # processes original.png
+python3 desynth.py path/to/image.png  # processes any input
+```
+
 ### Flags
 
 | flag                  | default | when to use |
@@ -98,7 +111,7 @@ Hugging Face and caches them.
 ### Quality check
 
 ```powershell
-python compare.py Original.png out\<output>.png
+python compare.py original.png out\<output>.png
 ```
 
 Prints PSNR, SSIM (full + low/high band), MAE, MSE, and per-channel

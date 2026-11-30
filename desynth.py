@@ -93,8 +93,30 @@ from diffusers.pipelines.qwenimage21.pipeline_qwenimage21 import calculate_dimen
 from diffusers.utils import load_image
 from diffusers.utils.torch_utils import randn_tensor
 
+
+# This module monkey-patches diffusers internals and uses private APIs
+# (pipe._encode_vae_image, pipe._drop_idx, ...), so it is only tested against
+# the diffusers range pinned in requirements*.txt. Warn instead of failing
+# obscurely when running outside that range.
+def _check_diffusers_version() -> None:
+    try:
+        import diffusers
+
+        parts = diffusers.__version__.split(".")
+        if not (int(parts[0]) == 0 and int(parts[1]) == 42):
+            print(
+                f"[warn] diffusers {diffusers.__version__} is outside the tested "
+                "range >=0.42,<0.43; private-API usage may break.",
+                flush=True,
+            )
+    except Exception:
+        pass
+
+
+_check_diffusers_version()
+
 ROOT = Path(__file__).parent
-DEFAULT_INPUT = ROOT / "Original.png"
+DEFAULT_INPUT = ROOT / "original.png"
 OUT_DIR = ROOT / "out"
 
 # Ordered list of GGUF quants to try, best quality first.
@@ -108,6 +130,10 @@ GGUF_FALLBACK_CHAIN: list[tuple[str, list[Path]]] = [
     ("Q4_K_M (~4.2 GB)", [
         ROOT / "qwen-image-2.1-Q4_K_M.gguf",
         ROOT / "Qwen-Image-2.1-Q4_K_M.gguf",
+    ]),
+    ("Q2_K_M (lowest memory)", [
+        ROOT / "qwen-image-2.1-Q2_K_M.gguf",
+        ROOT / "Qwen-Image-2.1-Q2_K_M.gguf",
     ]),
 ]
 
@@ -123,6 +149,10 @@ GGUF_TRANSFORMER = next(
 # lightx2v/Qwen-Image-2.1-Lightning
 LIGHTNING_LORA = ROOT / "pytorch_lora_weights.safetensors"
 EMBEDS_CACHE = ROOT / "embeds_cache.pt"
+# Must match precompute_embeds.py's PROMPT_POS / PROMPT_NEG; used to verify a
+# cache's metadata before trusting its embeddings.
+EXPECTED_PROMPT_POS = ""
+EXPECTED_PROMPT_NEG = "blurry, ugly, bad quality,"
 # Width of Qwen-Image 2.1's Qwen3-VL text embeddings (the old Qwen2.5-VL cache is 3584).
 TEXT_EMBED_DIM = 4096
 
@@ -195,7 +225,7 @@ else:
 print(f"[device] {DEVICE}  dtype={COMPUTE_DTYPE}")
 
 
-def build_pipeline(
+def _build_pipeline_inner(
     transformer_path: Path = GGUF_TRANSFORMER, lightning_weight: float = LIGHTNING_WEIGHT
 ) -> QwenImage21Pipeline:
     required = (transformer_path, EMBEDS_CACHE) + ((LIGHTNING_LORA,) if lightning_weight else ())
@@ -275,6 +305,29 @@ def build_pipeline(
     pipe.vae.enable_tiling()
 
     return pipe
+
+
+def build_pipeline(
+    transformer_path: Path = GGUF_TRANSFORMER, lightning_weight: float = LIGHTNING_WEIGHT
+) -> QwenImage21Pipeline:
+    """Build a pipeline, releasing partially-built state on failure.
+
+    Without this, a build that OOMs halfway leaves the transformer/VAE
+    allocations alive (held by the traceback) and the lower-quant retry in
+    main() starts with less free memory than the first attempt had.
+    """
+    try:
+        return _build_pipeline_inner(transformer_path, lightning_weight)
+    except BaseException:
+        import gc
+
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+            torch.cuda.ipc_collect()
+        if torch.backends.mps.is_available():
+            torch.mps.empty_cache()
+        raise
 
 
 def _split(arr, sigma):
@@ -420,6 +473,28 @@ def run_once(pipe, image, embeds, *, denoise: float, steps: int, seed: int, pass
     return current
 
 
+def validate_args(args) -> list[str]:
+    """Return human-readable errors for out-of-range CLI values ([] = ok)."""
+    errors = []
+    if args.passes < 1:
+        errors.append(f"--passes must be >= 1 (got {args.passes})")
+    if args.steps < 1:
+        errors.append(f"--steps must be >= 1 (got {args.steps})")
+    for d in args.denoise:
+        if not (0.0 < d <= 1.0):
+            errors.append(f"--denoise values must be in (0, 1] (got {d})")
+    for s in args.restore_sigma:
+        if s <= 0:
+            errors.append(f"--restore-sigma values must be > 0 (got {s})")
+    if args.restore_order < 1:
+        errors.append(f"--restore-order must be >= 1 (got {args.restore_order})")
+    if args.resolution < 64:
+        errors.append(f"--resolution must be >= 64 (got {args.resolution})")
+    if args.unsharp < 0:
+        errors.append(f"--unsharp must be >= 0 (got {args.unsharp})")
+    return errors
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("input", nargs="?", default=str(DEFAULT_INPUT), help="input image path")
@@ -440,6 +515,9 @@ def main() -> None:
     args = parser.parse_args()
     if args.restore_sigma is None:
         args.restore_sigma = [DEFAULT_RESTORE_SIGMA[args.restore_mode]]
+    _errors = validate_args(args)
+    if _errors:
+        parser.error("; ".join(_errors))
 
     if args.seed is None:
         import secrets
@@ -455,7 +533,32 @@ def main() -> None:
     image = load_image(str(input_path))
     print(f"input: {input_path.name}  size={image.size}")
 
-    embeds = torch.load(EMBEDS_CACHE, map_location="cpu", weights_only=False)
+    # weights_only=True: the cache is a distributed binary, so it must never
+    # be unpickled with code execution. Caches in the weights-only format
+    # (tensors + primitives, as precompute_embeds.py now writes) load fine.
+    try:
+        embeds = torch.load(EMBEDS_CACHE, map_location="cpu", weights_only=True)
+    except Exception as exc:
+        raise SystemExit(
+            f"could not load {EMBEDS_CACHE.name} with weights_only=True: {exc}\n"
+            "The cache is in an older format or corrupted. Rebuild it with "
+            "`python precompute_embeds.py`."
+        )
+    _meta = embeds.get("meta") if isinstance(embeds, dict) else None
+    if isinstance(_meta, dict):
+        if _meta.get("source") not in (None, f"{QWEN_IMAGE_REPO}/text_encoder"):
+            raise SystemExit(
+                f"{EMBEDS_CACHE.name} was built from an unexpected source "
+                f"({_meta.get('source')!r}). Rebuild it with `python precompute_embeds.py`."
+            )
+        for _key, _expected in (("prompt_pos", EXPECTED_PROMPT_POS), ("prompt_neg", EXPECTED_PROMPT_NEG)):
+            if _key in _meta and _meta[_key] != _expected:
+                raise SystemExit(
+                    f"{EMBEDS_CACHE.name} was built with different prompts "
+                    f"({_key} differs). Rebuild it with `python precompute_embeds.py`."
+                )
+    else:
+        print("[warn] embeds cache carries no metadata; provenance not verified.")
     print(f"embeds: pos={tuple(embeds['prompt_embeds'].shape)} neg={tuple(embeds['negative_prompt_embeds'].shape)}")
     if embeds["prompt_embeds"].shape[-1] != TEXT_EMBED_DIM:
         raise SystemExit(
@@ -534,6 +637,28 @@ def main() -> None:
     denoise_queue = list(args.denoise)
     first_denoise = denoise_queue.pop(0)
 
+    def _png_info(denoise, sigma=None, intermediate=False):
+        # Provenance in PNG text chunks: seed + sampling/restore parameters,
+        # so a random-seed run stays reproducible from the file alone.
+        # (File names are unchanged.)
+        from PIL.PngImagePlugin import PngInfo
+
+        info = PngInfo()
+        info.add_text("desynth_seed", str(args.seed))
+        info.add_text("desynth_steps", str(args.steps))
+        info.add_text("desynth_denoise", f"{denoise:g}")
+        info.add_text("desynth_passes", str(args.passes))
+        info.add_text("desynth_resolution", str(args.resolution))
+        info.add_text("desynth_transformer", used_path.name if used_path else "")
+        if intermediate:
+            info.add_text("desynth_intermediate", "pre-restore")
+        elif args.restore:
+            info.add_text("desynth_restore_mode", args.restore_mode)
+            info.add_text("desynth_restore_sigma", f"{sigma:g}")
+            info.add_text("desynth_restore_order", str(args.restore_order))
+            info.add_text("desynth_unsharp", f"{args.unsharp:g}")
+        return info
+
     def _save(clean_pil, denoise):
         tag = f"_s{args.steps}_d{denoise:.3f}_p{args.passes}{model_tag}"
         if args.restore:
@@ -548,15 +673,15 @@ def main() -> None:
                     unsharp_strength=args.unsharp,
                 )
                 final_path = OUT_DIR / f"{stem}_desynth{tag}_r{sigma:g}{mode_tag}.png"
-                final_pil.save(final_path)
+                final_pil.save(final_path, pnginfo=_png_info(denoise, sigma))
                 print(f"  -> {final_path.relative_to(ROOT)}")
             if args.keep_intermediate:
                 mid_path = OUT_DIR / f"{stem}_desynth{tag}.png"
-                clean_pil.save(mid_path)
+                clean_pil.save(mid_path, pnginfo=_png_info(denoise, intermediate=True))
                 print(f"  -> {mid_path.relative_to(ROOT)}  (intermediate)")
         else:
             final_path = OUT_DIR / f"{stem}_desynth{tag}.png"
-            clean_pil.save(final_path)
+            clean_pil.save(final_path, pnginfo=_png_info(denoise))
             print(f"  -> {final_path.relative_to(ROOT)}")
 
     # Sampling is seeded per call, so the probe is the first denoise's result.

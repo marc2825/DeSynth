@@ -1,0 +1,8 @@
+# Added by Muse (INCOgn1t0-BOT).
+*.gguf
+*.safetensors
+out/
+__pycache__/
+*.pyc
+.venv/
+.DS_Store

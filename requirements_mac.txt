@@ -2,11 +2,11 @@
 --extra-index-url https://pypi.org/simple
 torch>=2.4.0
 torchvision>=0.18.0
-diffusers>=0.42
-transformers>=5.17
-accelerate>=1.0
-peft>=0.20
-gguf>=0.10
+diffusers>=0.42,<0.43
+transformers>=5.17,<5.18
+accelerate>=1.0,<1.1
+peft>=0.20,<0.21
+gguf>=0.10,<0.11
 sentencepiece
 protobuf
 pillow
@@ -14,3 +14,4 @@ safetensors
 brotli>=1.2
 numpy
 opencv-python
+scikit-image  # compare.py only
