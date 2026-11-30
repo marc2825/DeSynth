@@ -20,7 +20,7 @@ def load(path: Path) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
-def metrics(a: np.ndarray, b: np.ndarray) -> dict:
+def metrics(a: np.ndarray, b: np.ndarray, band_sigma: float = 1.95) -> dict:
     af = a.astype(np.float64)
     bf = b.astype(np.float64)
     diff = af - bf
@@ -39,9 +39,10 @@ def metrics(a: np.ndarray, b: np.ndarray) -> dict:
         hb = cv2.calcHist([b], [c], None, [256], [0, 256]).flatten()
         hist_corr.append(float(cv2.compareHist(ha, hb, cv2.HISTCMP_CORREL)))
 
-    # Frequency-band agreement: split at sigma=1.95 (the pipeline cutoff) and
-    # measure SSIM in each band separately. Tells us where similarity lives.
-    sigma = 1.95
+    # Frequency-band agreement: split at band_sigma and measure SSIM in each
+    # band separately. Tells us where similarity lives. The default (1.95) is
+    # the historical pipeline cutoff; pass --band-sigma to match another one.
+    sigma = band_sigma
     low_a = cv2.GaussianBlur(af.astype(np.float32), (0, 0), sigmaX=sigma, sigmaY=sigma)
     low_b = cv2.GaussianBlur(bf.astype(np.float32), (0, 0), sigmaX=sigma, sigmaY=sigma)
     high_a = af.astype(np.float32) - low_a
@@ -107,6 +108,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("a", help="reference image")
     parser.add_argument("b", help="comparison image")
+    parser.add_argument("--band-sigma", type=float, default=1.95, help="Gaussian sigma for the low/high band SSIM split (default: historical 1.95)")
     parser.add_argument("--visual", action="store_true", help="save side-by-side PNG")
     parser.add_argument("--visual-out", type=Path, default=None, help="output path for --visual")
     args = parser.parse_args()
@@ -117,7 +119,7 @@ def main() -> None:
         print(f"resizing b from {b.shape} to {a.shape}")
         b = cv2.resize(b, (a.shape[1], a.shape[0]), interpolation=cv2.INTER_LANCZOS4)
 
-    m = metrics(a, b)
+    m = metrics(a, b, band_sigma=args.band_sigma)
     print(f"  shape:           {m['shape']}")
     print(f"  PSNR:            {m['psnr_db']:.2f} dB        (higher = closer; >40 typically imperceptible)")
     print(f"  SSIM:            {m['ssim']:.4f}            (1.0 = identical)")
