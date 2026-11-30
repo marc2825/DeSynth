@@ -6,7 +6,9 @@ from __future__ import annotations
 import argparse
 import logging
 import os
+import time
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 
 # Silence known-harmless noise from torch/diffusers/HF.
@@ -195,8 +197,63 @@ else:
 print(f"[device] {DEVICE}  dtype={COMPUTE_DTYPE}")
 
 
+OFFLOAD_LEVELS = ["none", "model", "sequential"]  # weakest -> strongest
+
+
+def _estimate_offload(transformer_path: Path) -> str:
+    """Pick a CUDA offload level from free VRAM and the GGUF file size."""
+    try:
+        free, _total = torch.cuda.mem_get_info()
+    except Exception:
+        return "sequential"
+    size = transformer_path.stat().st_size if transformer_path.exists() else 0
+    gib = 1024 ** 3
+    if free >= size + 3.0 * gib:
+        return "none"
+    if free >= size * 0.5 + 1.5 * gib:
+        return "model"
+    return "sequential"
+
+
+# ---------------------------------------------------------------------------
+# Optional stage profiling (--profile). Wall-clock with CUDA synchronisation
+# around each stage. The VAE decode runs inside the pipeline call, so it is
+# included in "sample".
+# ---------------------------------------------------------------------------
+_PROFILE = {"enabled": False, "times": {}}
+
+
+@contextmanager
+def _stage(name):
+    if not _PROFILE["enabled"]:
+        yield
+        return
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    try:
+        yield
+    finally:
+        if torch.cuda.is_available():
+            torch.cuda.synchronize()
+        dt = time.perf_counter() - t0
+        _PROFILE["times"][name] = _PROFILE["times"].get(name, 0.0) + dt
+
+
+def _timed(name, fn, *args, **kwargs):
+    with _stage(name):
+        return fn(*args, **kwargs)
+
+
+def _profile_report() -> None:
+    if _PROFILE["enabled"] and _PROFILE["times"]:
+        parts = "  ".join(f"{k}={v:.2f}s" for k, v in _PROFILE["times"].items())
+        print(f"[profile] {parts}")
+
+
 def build_pipeline(
-    transformer_path: Path = GGUF_TRANSFORMER, lightning_weight: float = LIGHTNING_WEIGHT
+    transformer_path: Path = GGUF_TRANSFORMER, lightning_weight: float = LIGHTNING_WEIGHT,
+    offload: str | None = None, vae_tiling: bool = True,
 ) -> QwenImage21Pipeline:
     required = (transformer_path, EMBEDS_CACHE) + ((LIGHTNING_LORA,) if lightning_weight else ())
     for p in required:
@@ -206,6 +263,8 @@ def build_pipeline(
             )
 
     dtype = COMPUTE_DTYPE
+    if offload is None:
+        offload = _estimate_offload(transformer_path) if DEVICE == "cuda" else "model"
 
     # Offline if cached; download once if not.
     def _load(loader, **kwargs):
@@ -263,7 +322,12 @@ def build_pipeline(
     #             sequential offload's internals are CUDA-only in diffusers.
     #             On CPU this still runs entirely in system RAM.
     if DEVICE == "cuda":
-        pipe.enable_sequential_cpu_offload()
+        if offload == "none":
+            pass  # everything resident; fastest when VRAM allows
+        elif offload == "model":
+            pipe.enable_model_cpu_offload()
+        else:
+            pipe.enable_sequential_cpu_offload()
     else:
         # enable_model_cpu_offload falls back to CPU→device per sub-module,
         # which accelerate supports on MPS as of accelerate>=0.26.
@@ -272,7 +336,8 @@ def build_pipeline(
         except TypeError:
             # Older accelerate doesn't accept 'device' kwarg; move manually.
             pipe.enable_model_cpu_offload()
-    pipe.vae.enable_tiling()
+    if vae_tiling:
+        pipe.vae.enable_tiling()
 
     return pipe
 
@@ -314,18 +379,62 @@ def _restore_edge(clean, original, sigma_safe, sigma_edge=1.0):
 # carries the watermark back; n=4 passes 0.4% and n=12 next to nothing, so the
 # cutoff can sit higher. Past n=12 the SynthID limit stopped moving.
 # sigma is the Gaussian with the same half-gain point (fc = 0.1874/sigma px^-1).
-def _restore_butterworth(clean, original, sigma, order=DEFAULT_RESTORE_ORDER, pad=64):
+_BUTTERWORTH_SPEC_CACHE: dict = {}
+
+
+def _butterworth_spectrum(clean, original, pad=64):
+    """rfft2 of the reflect-padded (clean - original) diff, plus irfft inputs."""
     import numpy as np
-    original = original.astype("float32")
-    diff = clean.astype("float32") - original
+
+    original_f = original.astype("float32")
+    diff = clean.astype("float32") - original_f
     # Reflect-pad so the FFT's wraparound doesn't seam opposite borders together.
     diff = np.pad(diff, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")
-    h, w = diff.shape[:2]
-    f = np.hypot(np.fft.fftfreq(h)[:, None], np.fft.rfftfreq(w)[None, :])
-    fc = np.sqrt(np.log(2) / 2) / (np.pi * sigma)
-    gain = 1.0 / (1.0 + (f / fc) ** (2 * order))
-    low = np.fft.irfft2(np.fft.rfft2(diff, axes=(0, 1)) * gain[..., None], s=(h, w), axes=(0, 1))
-    return (original + low[pad:-pad, pad:-pad]).clip(0, 255)
+    spec = np.fft.rfft2(diff, axes=(0, 1))
+    return spec, diff.shape, original_f
+
+
+def _restore_butterworth(clean, original, sigma, order=DEFAULT_RESTORE_ORDER, pad=64):
+    import hashlib
+
+    import numpy as np
+
+    # Single-entry memo: in a sigma sweep only the gain changes, so the FFT
+    # of the diff is computed once per (clean, original) pair.
+    key = (
+        clean.shape,
+        original.shape,
+        hashlib.blake2b(clean.tobytes(), digest_size=16).digest(),
+        hashlib.blake2b(original.tobytes(), digest_size=16).digest(),
+    )
+    cached = _BUTTERWORTH_SPEC_CACHE.get("last")
+    if cached is not None and cached[0] == key:
+        spec, shape, original_f = cached[1]
+    else:
+        spec, shape, original_f = _butterworth_spectrum(clean, original, pad)
+        _BUTTERWORTH_SPEC_CACHE["last"] = (key, (spec, shape, original_f))
+    h, w = shape[:2]
+    # float32 throughout: float64 grids used to upcast the spectrum to
+    # complex128 in the multiply, doubling memory and traffic.
+    f = np.hypot(
+        np.fft.fftfreq(h).astype("float32")[:, None],
+        np.fft.rfftfreq(w).astype("float32")[None, :],
+    )
+    fc = np.float32(np.sqrt(np.log(2) / 2) / (np.pi * sigma))
+    # (f/fc)^(2*order) == ((f/fc)^2)^order, evaluated by repeated squaring.
+    ratio2 = (f * f) / (fc * fc)
+    power = np.ones_like(ratio2)
+    base = ratio2
+    e = int(order)
+    while e > 0:
+        if e & 1:
+            power = power * base
+        e >>= 1
+        if e:
+            base = base * base
+    gain = (1.0 / (1.0 + power)).astype("float32")
+    low = np.fft.irfft2(spec * gain[..., None], s=(h, w), axes=(0, 1))
+    return (original_f + low[pad:-pad, pad:-pad]).clip(0, 255)
 
 
 def _restore(clean_pil, original_pil, *, sigma: float, mode: str = "gaussian", order: int = DEFAULT_RESTORE_ORDER, unsharp_strength: float = 0.0):
@@ -374,11 +483,34 @@ def _sample(pipe, image, embeds, *, denoise: float, steps: int, seed: int, resol
         raise ValueError(f"denoise {denoise} at {steps} steps leaves no sampler step")
 
     width, height, _ = calculate_dimensions(resolution * resolution, image.width / image.height)
-    # The 2.1 VAE takes RGBA, as in the pipeline's own condition-image path.
-    pixels = pipe.image_processor.preprocess(image.convert("RGBA"), height=height, width=width)
-    image_latents = pipe._encode_vae_image(pixels.unsqueeze(2).to(device, pipe.vae.dtype), generator).to(dtype)
-    _, channels, _, lat_h, lat_w = image_latents.shape
-    image_latents = pipe._pack_latents(image_latents, 1, channels, lat_h, lat_w)
+    # Cache the packed input latents on the pipeline: a denoise sweep would
+    # otherwise VAE-encode the same input once per value. Later passes get a
+    # different input image, so they miss the cache and re-encode as before.
+    # Note: the VAE posterior draw consumes the generator, so on a cache hit
+    # the noise drawn afterwards differs from an uncached run with the same
+    # seed. Single-value runs are unaffected (the first call always misses).
+    import hashlib
+
+    _latent_cache = getattr(pipe, "_desynth_latent_cache", None)
+    if _latent_cache is None:
+        _latent_cache = pipe._desynth_latent_cache = {}
+    _cache_key = (
+        image.size,
+        image.mode,
+        width,
+        height,
+        hashlib.blake2b(image.tobytes(), digest_size=16).digest(),
+    )
+    if _cache_key in _latent_cache:
+        image_latents = _latent_cache[_cache_key]
+    else:
+        with _stage("encode"):
+            # The 2.1 VAE takes RGBA, as in the pipeline's own condition-image path.
+            pixels = pipe.image_processor.preprocess(image.convert("RGBA"), height=height, width=width)
+            _raw_latents = pipe._encode_vae_image(pixels.unsqueeze(2).to(device, pipe.vae.dtype), generator).to(dtype)
+        _, _channels, _, _lat_h, _lat_w = _raw_latents.shape
+        image_latents = pipe._pack_latents(_raw_latents, 1, _channels, _lat_h, _lat_w)
+        _latent_cache[_cache_key] = image_latents
 
     sched = pipe.scheduler.config
     mu = calculate_shift(
@@ -395,7 +527,8 @@ def _sample(pipe, image, embeds, *, denoise: float, steps: int, seed: int, resol
     noise = randn_tensor(image_latents.shape, generator=generator, device=device, dtype=dtype)
     latents = sigma * noise + (1.0 - sigma) * image_latents
 
-    return pipe(
+    with _stage("sample"):
+        _result = pipe(
         prompt_embeds=embeds["prompt_embeds"],
         prompt_embeds_mask=embeds["prompt_embeds_mask"],
         negative_prompt_embeds=embeds["negative_prompt_embeds"],
@@ -407,7 +540,8 @@ def _sample(pipe, image, embeds, *, denoise: float, steps: int, seed: int, resol
         true_cfg_scale=CFG,
         use_kv_cache=False,
         generator=generator,
-    ).images[0].convert("RGB")
+        )
+    return _result.images[0].convert("RGB")
 
 
 def run_once(pipe, image, embeds, *, denoise: float, steps: int, seed: int, passes: int, resolution: int):
@@ -422,7 +556,7 @@ def run_once(pipe, image, embeds, *, denoise: float, steps: int, seed: int, pass
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("input", nargs="?", default=str(DEFAULT_INPUT), help="input image path")
+    parser.add_argument("input", nargs="+", default=[str(DEFAULT_INPUT)], help="input image path(s); the pipeline is built once and reused")
     parser.add_argument("--denoise", type=float, nargs="+", default=[DEFAULT_DENOISE], help="denoise strength(s)")
     parser.add_argument("--steps", type=int, default=DEFAULT_STEPS, help="sampler steps")
     parser.add_argument("--passes", type=int, default=1, help="sequential img2img passes")
@@ -436,10 +570,16 @@ def main() -> None:
     parser.add_argument("--transformer", type=Path, default=GGUF_TRANSFORMER, help="alt GGUF transformer path")
     parser.add_argument("--resolution", type=int, default=RESOLUTION, help="sampling area as N*N px; aspect follows input")
     parser.add_argument("--lightning-weight", type=float, default=LIGHTNING_WEIGHT, help="Lightning LoRA strength; 0 = off (use more --steps)")
+    parser.add_argument("--offload", choices=["auto", "none", "model", "sequential"], default=None, help="CUDA offload level; default: $DESYNTH_OFFLOAD or auto (chosen from free VRAM, escalating on OOM)")
+    parser.add_argument("--fast", action="store_true", help="speed-first quant order: try Q4_K_M before Q8_0 (less weight streaming/dequant per step)")
+    parser.add_argument("--profile", action="store_true", help="print per-stage timings: load/encode/sample/restore/save")
+    parser.add_argument("--vae-tiling-threshold", type=int, default=RESOLUTION, help="enable VAE tiling at or above this sampling resolution (tiling costs overlap recompute; below this it is skipped)")
     parser.set_defaults(restore=True)
     args = parser.parse_args()
     if args.restore_sigma is None:
         args.restore_sigma = [DEFAULT_RESTORE_SIGMA[args.restore_mode]]
+
+    _PROFILE["enabled"] = args.profile
 
     if args.seed is None:
         import secrets
@@ -448,12 +588,15 @@ def main() -> None:
     else:
         print(f"seed: {args.seed} (fixed)")
 
-    input_path = Path(args.input)
-    if not input_path.exists():
-        raise SystemExit(f"missing {input_path}")
-
-    image = load_image(str(input_path))
-    print(f"input: {input_path.name}  size={image.size}")
+    inputs = []
+    for _raw in args.input:
+        _path = Path(_raw)
+        if not _path.exists():
+            raise SystemExit(f"missing {_path}")
+        _img = load_image(str(_path))
+        print(f"input: {_path.name}  size={_img.size}")
+        inputs.append((_path, _img))
+    input_path, image = inputs[0]
 
     embeds = torch.load(EMBEDS_CACHE, map_location="cpu", weights_only=False)
     print(f"embeds: pos={tuple(embeds['prompt_embeds'].shape)} neg={tuple(embeds['negative_prompt_embeds'].shape)}")
@@ -464,25 +607,41 @@ def main() -> None:
             "Run `python precompute_embeds.py` to rebuild it for Qwen-Image 2.1."
         )
 
-    # Build the fallback sequence to attempt.
+    # Build the fallback sequence to attempt: quant x offload level.
     # If --transformer was given explicitly, respect it and skip auto-fallback.
     explicit_transformer = args.transformer != GGUF_TRANSFORMER
+    quant_entries: list[tuple[str, Path]] = []
     if explicit_transformer:
-        attempt_chain = [(args.transformer.stem, args.transformer)]
+        quant_entries = [(args.transformer.stem, args.transformer)]
     else:
         # Walk GGUF_FALLBACK_CHAIN; skip entries whose file isn't on disk yet.
-        attempt_chain = []
         for label, cands in GGUF_FALLBACK_CHAIN:
             p = _resolve_gguf(cands)
             if p is not None:
-                attempt_chain.append((label, p))
-        if not attempt_chain:
+                quant_entries.append((label, p))
+        if not quant_entries:
             raise SystemExit(
                 "No GGUF transformer found. Download at least one quant:\n"
                 "  qwen-image-2.1-Q8_0.gguf    (~7.6 GB, best quality)\n"
                 "  qwen-image-2.1-Q4_K_M.gguf  (~4.2 GB, fallback)\n"
                 "from https://huggingface.co/unsloth/Qwen-Image-2.1-GGUF"
             )
+        if args.fast:
+            quant_entries.sort(key=lambda e: 0 if "Q4_K_M" in e[0] else 1)
+    requested_offload = args.offload or os.environ.get("DESYNTH_OFFLOAD") or "auto"
+    attempt_chain: list[tuple[str, Path, str]] = []
+    for label, path in quant_entries:
+        if DEVICE != "cuda":
+            attempt_chain.append((label, path, "model"))
+            continue
+        if requested_offload == "auto":
+            # An explicit --transformer keeps the historical sequential level.
+            start = "sequential" if explicit_transformer else _estimate_offload(path)
+            levels = [start] if explicit_transformer else OFFLOAD_LEVELS[OFFLOAD_LEVELS.index(start):]
+        else:
+            levels = [requested_offload]
+        for level in levels:
+            attempt_chain.append((label, path, level))
 
     OUT_DIR.mkdir(exist_ok=True)
     stem = input_path.stem
@@ -491,14 +650,16 @@ def main() -> None:
     used_label = None
     used_path = None
 
-    for label, transformer_path in attempt_chain:
+    vae_tiling = args.resolution >= args.vae_tiling_threshold
+    for attempt_idx, (label, transformer_path, offload) in enumerate(attempt_chain):
         if pipe is not None:
             _free_pipeline(pipe)
             pipe = None
 
-        print(f"[quant] trying {label}  ({transformer_path.name})")
+        print(f"[quant] trying {label}  ({transformer_path.name})  offload={offload}")
         try:
-            pipe = build_pipeline(transformer_path=transformer_path, lightning_weight=args.lightning_weight)
+            with _stage("load"):
+                pipe = build_pipeline(transformer_path=transformer_path, lightning_weight=args.lightning_weight, offload=offload, vae_tiling=vae_tiling)
             # Run a single denoise pass to confirm the quant fits in memory
             # before committing to the full sweep.
             first_clean = run_once(
@@ -510,10 +671,10 @@ def main() -> None:
             used_path = transformer_path
             break   # success, keep this pipe for remaining denoise values
         except BaseException as exc:
-            if _is_oom(exc) and not explicit_transformer:
-                next_entries = attempt_chain[attempt_chain.index((label, transformer_path)) + 1:]
+            if _is_oom(exc):
+                next_entries = attempt_chain[attempt_idx + 1:]
                 if next_entries:
-                    print(f"[OOM] {label} ran out of memory, retrying with {next_entries[0][0]}")
+                    print(f"[OOM] {label} / offload={offload} ran out of memory, retrying with {next_entries[0][0]} / offload={next_entries[0][2]}")
                     continue
             raise   # non-OOM error or no fallback left, propagate
 
@@ -530,17 +691,13 @@ def main() -> None:
     if args.lightning_weight != LIGHTNING_WEIGHT:
         model_tag += f"_lw{args.lightning_weight:g}"
 
-    # The first denoise value was already run above to probe memory; reuse it.
-    denoise_queue = list(args.denoise)
-    first_denoise = denoise_queue.pop(0)
-
-    def _save(clean_pil, denoise):
+    def _save(clean_pil, denoise, image, stem):
         tag = f"_s{args.steps}_d{denoise:.3f}_p{args.passes}{model_tag}"
         if args.restore:
             mode_tag = {"butterworth": f"_bw{args.restore_order}"}.get(args.restore_mode, f"_{args.restore_mode}")
             # Restore is cheap post-processing, so every sigma reuses this one sample.
             for sigma in args.restore_sigma:
-                final_pil = _restore(
+                final_pil = _timed("restore", _restore,
                     clean_pil, image,
                     sigma=sigma,
                     mode=args.restore_mode,
@@ -548,26 +705,35 @@ def main() -> None:
                     unsharp_strength=args.unsharp,
                 )
                 final_path = OUT_DIR / f"{stem}_desynth{tag}_r{sigma:g}{mode_tag}.png"
-                final_pil.save(final_path)
+                _timed("save", final_pil.save, final_path)
                 print(f"  -> {final_path.relative_to(ROOT)}")
             if args.keep_intermediate:
                 mid_path = OUT_DIR / f"{stem}_desynth{tag}.png"
-                clean_pil.save(mid_path)
+                _timed("save", clean_pil.save, mid_path)
                 print(f"  -> {mid_path.relative_to(ROOT)}  (intermediate)")
         else:
             final_path = OUT_DIR / f"{stem}_desynth{tag}.png"
-            clean_pil.save(final_path)
+            _timed("save", clean_pil.save, final_path)
             print(f"  -> {final_path.relative_to(ROOT)}")
 
     # Sampling is seeded per call, so the probe is the first denoise's result.
-    _save(first_clean, first_denoise)
-    for denoise in denoise_queue:
-        clean_pil = run_once(
-            pipe, image, embeds,
-            denoise=denoise, steps=args.steps,
-            seed=args.seed, passes=args.passes, resolution=args.resolution,
-        )
-        _save(clean_pil, denoise)
+    def _process(proc_image, proc_stem, probe_clean=None):
+        for i, denoise in enumerate(args.denoise):
+            if i == 0 and probe_clean is not None:
+                clean_pil = probe_clean
+            else:
+                clean_pil = run_once(
+                    pipe, proc_image, embeds,
+                    denoise=denoise, steps=args.steps,
+                    seed=args.seed, passes=args.passes, resolution=args.resolution,
+                )
+            _save(clean_pil, denoise, proc_image, proc_stem)
+
+    _process(image, stem, first_clean)
+    for _extra_path, _extra_image in inputs[1:]:
+        _process(_extra_image, _extra_path.stem)
+
+    _profile_report()
 
 
 if __name__ == "__main__":
