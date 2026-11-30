@@ -170,7 +170,8 @@ DEFAULT_DENOISE = 0.15625
 # a step of margin: the old 1.95 sat at the edge and broke when SynthID changed.
 DEFAULT_RESTORE_MODE = "butterworth"
 DEFAULT_RESTORE_ORDER = 12
-DEFAULT_RESTORE_SIGMA = {"butterworth": 2.4, "gaussian": 0.8, "edge": 0.8}
+DEFAULT_RESTORE_SIGMA = {"butterworth": 2.4, "gaussian": 0.8, "edge": 0.8,
+                         "pyramid": 2.4, "shrink": 1.0, "wiener": 1.0, "guided": 2.4}
 
 # ---------------------------------------------------------------------------
 # Device / dtype selection: CUDA > MPS (Apple Silicon) > CPU
@@ -328,7 +329,116 @@ def _restore_butterworth(clean, original, sigma, order=DEFAULT_RESTORE_ORDER, pa
     return (original + low[pad:-pad, pad:-pad]).clip(0, 255)
 
 
-def _restore(clean_pil, original_pil, *, sigma: float, mode: str = "gaussian", order: int = DEFAULT_RESTORE_ORDER, unsharp_strength: float = 0.0):
+# Pyramid: per-band mix between clean and original (Laplacian bands built
+# from cv2 Gaussian pyramids). alphas are ordered low -> high frequency;
+# the coarsest residual band always comes from clean.
+def _restore_pyramid(clean, original, alphas):
+    import cv2
+
+    levels = len(alphas)
+
+    def _gauss_pyr(img):
+        pyr = [img.astype("float32")]
+        for _ in range(levels):
+            pyr.append(cv2.pyrDown(pyr[-1]))
+        return pyr
+
+    gc = _gauss_pyr(clean)
+    go = _gauss_pyr(original)
+    rec = gc[-1]  # residual (lowest band): clean only
+    for i in range(levels - 1, -1, -1):
+        size = (gc[i].shape[1], gc[i].shape[0])
+        band_c = gc[i] - cv2.pyrUp(gc[i + 1], dstsize=size)
+        band_o = go[i] - cv2.pyrUp(go[i + 1], dstsize=size)
+        a = float(alphas[levels - 1 - i])  # alphas low -> high; band 0 is finest
+        rec = cv2.pyrUp(rec, dstsize=size) + (1.0 - a) * band_c + a * band_o
+    return rec.clip(0, 255)
+
+
+# Shrink: out = clean + soft-thresholded detail bands of the residual
+# r = original - clean (a trous decomposition by successive Gaussian blurs).
+# The watermark is low-amplitude and spread out, while real edges/texture are
+# large sparse coefficients, so amplitude discriminates where a frequency
+# cutoff cannot. The residual's own low band is dropped (low stays clean's).
+def _restore_shrink(clean, original, sigma):
+    import cv2
+    import numpy as np
+
+    r = original.astype("float32") - clean.astype("float32")
+    kept = np.zeros_like(r)
+    prev = r
+    for s in (1.0, 2.0, 4.0, 8.0, 16.0):
+        low = cv2.GaussianBlur(r, (0, 0), sigmaX=s, sigmaY=s)
+        detail = prev - low
+        mad = np.median(np.abs(detail), axis=(0, 1)) * 1.4826  # per-channel robust scale
+        tau = sigma * mad
+        kept += np.sign(detail) * np.maximum(np.abs(detail) - tau, 0.0)
+        prev = low
+    return (clean.astype("float32") + kept).clip(0, 255)
+
+
+# Wiener: radial gain estimated from this pair's own residual spectrum,
+# G(f) = P_r(f) / (P_r(f) + sigma * P_floor), where P_floor is a low
+# percentile of the radial residual power. Strong-residual bands (real
+# detail) pass; diffuse floor-level bands are damped. out = clean + G * r.
+def _restore_wiener(clean, original, sigma, pad=64):
+    import numpy as np
+
+    clean_f = clean.astype("float32")
+    resid = original.astype("float32") - clean_f
+    resid_p = np.pad(resid, ((pad, pad), (pad, pad), (0, 0)), mode="reflect")
+    h, w = resid_p.shape[:2]
+    spec = np.fft.rfft2(resid_p, axes=(0, 1))
+    power = (spec.real ** 2 + spec.imag ** 2).mean(axis=2)
+    f = np.hypot(np.fft.fftfreq(h)[:, None], np.fft.rfftfreq(w)[None, :])
+    nb = 64
+    idx = np.minimum((f / (f.max() + 1e-12) * nb).astype(int), nb - 1)
+    prof = np.zeros(nb, dtype="float64")
+    counts = np.zeros(nb, dtype="float64")
+    np.add.at(prof, idx.ravel(), power.ravel())
+    np.add.at(counts, idx.ravel(), 1.0)
+    prof /= np.maximum(counts, 1.0)
+    floor = np.percentile(prof[prof > 0], 10) if (prof > 0).any() else 0.0
+    gain = (prof / (prof + sigma * floor + 1e-12))[idx].astype("float32")
+    kept = np.fft.irfft2(spec * gain[..., None], s=(h, w), axes=(0, 1))
+    return (clean_f + kept[pad:-pad, pad:-pad]).clip(0, 255)
+
+
+# Guided filter (guide = single channel, src = single channel), implemented
+# on cv2.boxFilter so opencv-contrib's ximgproc is not required.
+def _guided_filter(guide, src, radius, eps):
+    import cv2
+
+    ksize = (2 * radius + 1, 2 * radius + 1)
+    mean_I = cv2.boxFilter(guide, -1, ksize, normalize=True)
+    mean_p = cv2.boxFilter(src, -1, ksize, normalize=True)
+    mean_Ip = cv2.boxFilter(guide * src, -1, ksize, normalize=True)
+    mean_II = cv2.boxFilter(guide * guide, -1, ksize, normalize=True)
+    a = (mean_Ip - mean_I * mean_p) / (mean_II - mean_I * mean_I + eps)
+    b = mean_p - a * mean_I
+    mean_a = cv2.boxFilter(a, -1, ksize, normalize=True)
+    mean_b = cv2.boxFilter(b, -1, ksize, normalize=True)
+    return mean_a * guide + mean_b
+
+
+# Guided: edge-preserving base/detail split. Base from clean, detail from
+# original, both split under the original's own guide image.
+def _restore_guided(clean, original, sigma):
+    import cv2
+    import numpy as np
+
+    radius = max(1, int(round(sigma * 4)))
+    eps = float((sigma * 16.0) ** 2)
+    guide = cv2.cvtColor(original, cv2.COLOR_RGB2GRAY).astype("float32")
+    out = np.empty(original.shape, dtype="float32")
+    for c in range(3):
+        base_o = _guided_filter(guide, original[:, :, c].astype("float32"), radius, eps)
+        base_c = _guided_filter(guide, clean[:, :, c].astype("float32"), radius, eps)
+        out[:, :, c] = base_c + (original[:, :, c].astype("float32") - base_o)
+    return out.clip(0, 255)
+
+
+def _restore(clean_pil, original_pil, *, sigma: float, mode: str = "gaussian", order: int = DEFAULT_RESTORE_ORDER, unsharp_strength: float = 0.0, band_alphas=None):
     import cv2
     import numpy as np
     from PIL import Image
@@ -343,6 +453,15 @@ def _restore(clean_pil, original_pil, *, sigma: float, mode: str = "gaussian", o
         combined = _restore_edge(clean, original, sigma)
     elif mode == "butterworth":
         combined = _restore_butterworth(clean, original, sigma, order)
+    elif mode == "pyramid":
+        alphas = band_alphas if band_alphas is not None else (0.2, 0.5, 0.8, 1.0, 1.0)
+        combined = _restore_pyramid(clean, original, alphas)
+    elif mode == "shrink":
+        combined = _restore_shrink(clean, original, sigma)
+    elif mode == "wiener":
+        combined = _restore_wiener(clean, original, sigma)
+    elif mode == "guided":
+        combined = _restore_guided(clean, original, sigma)
     else:
         raise ValueError(f"unknown restore mode: {mode}")
     combined = combined.astype("float32")
@@ -428,7 +547,8 @@ def main() -> None:
     parser.add_argument("--passes", type=int, default=1, help="sequential img2img passes")
     parser.add_argument("--seed", type=int, default=None, help="random per run if omitted")
     parser.add_argument("--restore-sigma", type=float, nargs="+", default=None, help="freq-restore sigma(s); default depends on --restore-mode")
-    parser.add_argument("--restore-mode", choices=["gaussian", "edge", "butterworth"], default=DEFAULT_RESTORE_MODE, help="restore recipe")
+    parser.add_argument("--restore-mode", choices=["gaussian", "edge", "butterworth", "pyramid", "shrink", "wiener", "guided"], default=DEFAULT_RESTORE_MODE, help="restore recipe (pyramid/shrink/wiener/guided are experimental; see README)")
+    parser.add_argument("--band-alphas", type=str, default=None, help="pyramid mode: per-band mix toward the original, low->high frequency, e.g. '0.2,0.5,0.8,1,1'")
     parser.add_argument("--restore-order", type=int, default=DEFAULT_RESTORE_ORDER, help="butterworth crossover steepness; higher = sharper")
     parser.add_argument("--unsharp", type=float, default=0.0, help="post-restore sharpening; try 0.2 for perceptual lift")
     parser.add_argument("--no-restore", dest="restore", action="store_false", help="skip frequency restore")
@@ -440,6 +560,16 @@ def main() -> None:
     args = parser.parse_args()
     if args.restore_sigma is None:
         args.restore_sigma = [DEFAULT_RESTORE_SIGMA[args.restore_mode]]
+    if args.band_alphas is not None:
+        try:
+            _alphas = tuple(float(x) for x in args.band_alphas.split(","))
+        except ValueError:
+            parser.error(f"--band-alphas must be comma-separated numbers (got {args.band_alphas!r})")
+        if not _alphas or any(not (0.0 <= a <= 1.0) for a in _alphas):
+            parser.error("--band-alphas values must be in [0, 1]")
+        args.band_alphas = _alphas
+    else:
+        args.band_alphas = None
 
     if args.seed is None:
         import secrets
@@ -537,7 +667,11 @@ def main() -> None:
     def _save(clean_pil, denoise):
         tag = f"_s{args.steps}_d{denoise:.3f}_p{args.passes}{model_tag}"
         if args.restore:
-            mode_tag = {"butterworth": f"_bw{args.restore_order}"}.get(args.restore_mode, f"_{args.restore_mode}")
+            if args.restore_mode == "pyramid":
+                _alphas = args.band_alphas if args.band_alphas is not None else (0.2, 0.5, 0.8, 1.0, 1.0)
+                mode_tag = "_pyr" + "-".join(f"{a:g}" for a in _alphas)
+            else:
+                mode_tag = {"butterworth": f"_bw{args.restore_order}"}.get(args.restore_mode, f"_{args.restore_mode}")
             # Restore is cheap post-processing, so every sigma reuses this one sample.
             for sigma in args.restore_sigma:
                 final_pil = _restore(
@@ -546,6 +680,7 @@ def main() -> None:
                     mode=args.restore_mode,
                     order=args.restore_order,
                     unsharp_strength=args.unsharp,
+                    band_alphas=args.band_alphas,
                 )
                 final_path = OUT_DIR / f"{stem}_desynth{tag}_r{sigma:g}{mode_tag}.png"
                 final_pil.save(final_path)

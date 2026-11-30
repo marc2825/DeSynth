@@ -102,7 +102,30 @@ python compare.py Original.png out\<output>.png
 ```
 
 Prints PSNR, SSIM (full + low/high band), MAE, MSE, and per-channel
-histogram correlation.
+histogram correlation. The band split uses `--band-sigma` (default 1.95, the
+historical cutoff; pass 2.4 to match the current butterworth default).
+
+### Experimental restore modes
+
+`--restore-mode` also accepts `pyramid`, `shrink`, `wiener` and `guided`.
+These are **experimental**: unlike the butterworth default, their SynthID
+return boundaries have *not* been measured, so treat outputs as unverified
+until each mode is swept on real images (see the evaluation protocol in the
+design notes).
+
+| mode      | idea                                                                 | key parameter |
+|-----------|----------------------------------------------------------------------|---------------|
+| `pyramid` | Laplacian-pyramid per-band mix of clean/original; residual band always clean | `--band-alphas` low→high (default `0.2,0.5,0.8,1,1`); `--restore-sigma` unused |
+| `shrink`  | `clean +` soft-thresholded residual detail bands (à trous); amplitude, not just frequency, discriminates detail from watermark | `--restore-sigma` = threshold scale vs per-band MAD |
+| `wiener`  | radial Wiener gain estimated from this pair's own residual spectrum | `--restore-sigma` = noise-floor scale |
+| `guided`  | guided-filter base/detail split: base from clean, detail from original | `--restore-sigma` sets filter radius/eps |
+
+`spectrum.py` measures the residual's radial power spectrum as CSV, for
+designing band settings:
+
+```bash
+python spectrum.py original.png clean.png --out spectrum.csv
+```
 
 ## Files
 
@@ -110,6 +133,7 @@ histogram correlation.
 |-----------------------------------------------------------|------------------------------------------------------------|
 | `desynth.py`                                              | main pipeline: img2img + restore in one call               |
 | `compare.py`                                              | similarity metrics between two images                      |
+| `spectrum.py`                                             | radial power spectrum of the residual (original − clean) as CSV |
 | `precompute_embeds.py`                                    | rebuilds `embeds_cache.pt` (downloads ~17.5 GB text encoder) |
 | `embeds_cache.pt`                                         | cached prompt embeddings (~200 KB)            |
 | `qwen-image-2.1-Q8_0.gguf`                                | Qwen-Image 2.1 transformer, GGUF Q8_0 quant (~7.6 GB)      |
