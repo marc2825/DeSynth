@@ -71,6 +71,7 @@ Download the transformer into the repo root:
 ```powershell
 python desynth.py                          # processes original.png
 python desynth.py path\to\image.png        # processes any input
+python desynth.py a.png b.png              # several inputs, one pipeline build
 ```
 
 Output: `out/<name>_desynth_s32_d0.156_p1_r2.4_bw12.png`. Random seed per run by
@@ -94,6 +95,10 @@ Hugging Face and caches them.
 | `--transformer PATH`  | Q8_0    | try a different GGUF quant |
 | `--resolution N`      | 1280    | sampling area N×N px (aspect follows input); higher keeps more detail |
 | `--lightning-weight X`| 0       | Lightning LoRA strength (0.8 if used); 0 = off |
+| `--offload M`         | auto    | CUDA offload: `auto` picks from free VRAM and escalates on OOM (none → model → sequential per quant); a fixed level, or `$DESYNTH_OFFLOAD`, pins it |
+| `--fast`              | off     | try Q4_K_M before Q8_0: less weight streaming/dequant per step under offload |
+| `--profile`           | off     | print per-stage timings (load/encode/sample/restore/save; VAE decode is inside sample) |
+| `--vae-tiling-threshold N` | 1280 | VAE tiling only at/above this sampling resolution; below it the overlap recompute is skipped |
 
 ### Quality check
 
